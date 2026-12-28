@@ -933,6 +933,7 @@ td.ps-act{white-space:nowrap;position:sticky;right:0;background:#fff;box-shadow:
 .nt-s > div { flex: 1; min-width: 0; } .nt-s p { margin: 4px 0 10px; font-size: 13px; color: var(--ink2); } .nt-s > div > b { display: block; } .nt-s .seg { display: inline-flex; }
 .login .box.wide { width: min(600px, 100%); } .login .box.wide .btn { width: auto; } .login .box.wide #nt-go { width: 100%; } .login .box.wide .f { margin-bottom: 0; } .login .box.wide .nt-s:first-of-type { border-top: 0; padding-top: 4px; } .login .box.wide .nt-s p { margin: 4px 0 10px; } .login .box.wide .actions { margin-top: 8px; padding-top: 0; border: 0; }
 .nt-a { border: 0; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--ink); text-decoration: underline; cursor: pointer; } .login .box.wide h1 { margin-bottom: 14px; }
+.nt-1 { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); } .nt-1 > b { display: block; margin-bottom: 10px; }
 .nt-ln { display: flex; justify-content: center; gap: 8px; margin-top: 12px; }
 .nt-e { min-height: 20px; font-size: 13px; font-weight: 600; margin-top: 10px; } .nt-e.bad { color: #dc2626; }
 .nt-l { margin: 8px 0 0; padding-left: 20px; line-height: 1.8; font-size: 14px; } body.nt-busy #drawer .dr-panel { pointer-events: none; } .nt-n[hidden] { display: none !important; }
@@ -4217,15 +4218,15 @@ begin
     on conflict (id) do update set uid = excluded.uid, name = excluded.name, username = excluded.username, role = excluded.role, updated_at = excluded.updated_at, deleted = false;
 end $f$;
 
-create or replace function public.first_admin_clan_log(p_code text, p_name text, p_username text, p_password text) returns void language plpgsql volatile security definer set search_path = pg_catalog, extensions, public, pg_temp as $f$
-declare h text;
+drop function if exists public.first_admin_clan_log(text, text, text, text);
+create or replace function public.first_admin_clan_log(p_name text, p_username text, p_password text) returns void language plpgsql volatile security definer set search_path = pg_catalog, extensions, public, pg_temp as $f$
 begin
   perform pg_advisory_xact_lock(7261544001);
   if exists (select 1 from public.logins_clan_log where not deleted) then raise exception 'This server already has an admin. Sign in instead'; end if;
-  select value into h from public.secrets_clan_log where key = 'setup';
-  if h is null or crypt(upper(regexp_replace(coalesce(p_code, ''), '[^A-Za-z0-9]', '', 'g')), h) <> h then raise exception 'Wrong setup code'; end if;
+  if not exists (select 1 from public.secrets_clan_log where key = 'open' and at > now() - interval '1 hour') then raise exception 'The 1 hour is over. Run the setup text again on the server, then press Start'; end if;
+  if coalesce(p_password, '') = '' then raise exception 'No admin yet'; end if;
   perform public.put_login_clan_log('u' || replace(gen_random_uuid()::text, '-', ''), p_name, p_username, 'admin', p_password);
-  delete from public.secrets_clan_log where key = 'setup';
+  delete from public.secrets_clan_log where key in ('open', 'setup');
 end $f$;
 
 create or replace function public.login_save_clan_log(p_id text, p_name text, p_username text, p_role text, p_password text) returns void language plpgsql volatile security definer set search_path = pg_catalog, extensions, public, pg_temp as $f$
@@ -4298,18 +4299,10 @@ create policy see_files_clan_log on storage.objects for select to authenticated 
 create policy add_files_clan_log on storage.objects for insert to authenticated with check (bucket_id = 'files-clan-log' and (select public.my_role_clan_log()) in ('admin', 'manager'));
 create policy remove_files_clan_log on storage.objects for delete to authenticated using (bucket_id = 'files-clan-log' and (select public.my_role_clan_log()) = 'admin');
 
--- ---------- 8. the setup code, shown once below. It works one time, only while there is no admin ----------
-do $do$
-declare c text;
-begin
-  perform set_config('clanlog.code', '', false);
-  if not exists (select 1 from public.logins_clan_log where not deleted) then
-    c := upper(encode(extensions.gen_random_bytes(10), 'hex'));
-    insert into public.secrets_clan_log (key, value) values ('setup', extensions.crypt(c, extensions.gen_salt('bf', 10))) on conflict (key) do update set value = excluded.value, at = now();
-    perform set_config('clanlog.code', regexp_replace(c, '(.{4})(?=.)', '\\1-', 'g'), false);
-  end if;
-end $do$;
-select 'SETUP CODE' as what, coalesce(nullif(current_setting('clanlog.code', true), ''), 'not needed: the first admin is already made') as result
+-- ---------- 8. the first admin can be made in the app for 1 hour from now, and only while there is no admin ----------
+delete from public.secrets_clan_log where key in ('open', 'setup');
+insert into public.secrets_clan_log (key, value) select 'open', 'yes' where not exists (select 1 from public.logins_clan_log where not deleted);
+select 'First admin' as what, case when exists (select 1 from public.secrets_clan_log where key = 'open') then 'open the app now and make your admin login (within 1 hour)' else 'already made' end as result
 union all select 'Tables', (select count(*)::text || ' of 18 ready' from pg_tables where schemaname = 'public' and tablename like '%\\_clan\\_log')
 union all select 'Tables with locks on', (select count(*)::text || ' of 18' from pg_tables where schemaname = 'public' and tablename like '%\\_clan\\_log' and rowsecurity)
 union all select 'Live updates', case when exists (select 1 from pg_publication_tables where tablename = 'changes_clan_log' and pubname like '%\\_realtime') then 'on' else 'NOT ON: tell the person who set up the app' end
@@ -4347,8 +4340,8 @@ union all select 'Making logins', case when has_table_privilege('auth.users', 'i
   pass: n => ({ access_token: n.access_token, refresh_token: n.refresh_token, expires_at: n.expires_at || Math.floor(Date.now() / 1000) + (+n.expires_in || 3600) }),
   async signIn(user, pw) { user = String(user || '').trim().toLowerCase(); if (!user || !pw) throw this.err('Enter the username and password');
     try { this.keep(this.pass(await this.req('/auth/v1/token?grant_type=password', { body: { email: user + '@clanlog.invalid', password: pw }, open: true }))); }
-    catch (e) { if (e.status === 429) throw this.err('Too many tries. Wait a few minutes.'); if (e.net) throw e; if (e.code === 'invalid_credentials' || /invalid login/i.test(e.message)) throw this.err('Wrong username or password. If the server was emptied, press "I have a setup code".'); if (e.status === 401) throw this.err('The server does not accept the public key. Check it in the connection.'); throw e; } },
-  async first() { try { return await this.rpc('pull', { p_since: 0 }, { ms: 120000 }); } catch (e) { if (e.code === 'PGRST202' || e.status === 404) throw this.err('The setup text was not run on this server yet.'); if (e.code === '42501' || e.status === 403) { this.keep(null); throw this.err('This login has no access to Factory ClanLog.'); } throw e; } },
+    catch (e) { if (e.status === 429) throw this.err('Too many tries. Wait a few minutes.'); if (e.net) throw e; if (e.code === 'invalid_credentials' || /invalid login/i.test(e.message)) throw this.err('Wrong username or password. If the server was emptied, press "Connect again".'); if (e.status === 401) throw this.err('The server does not accept the public key. Check it in the connection.'); throw e; } },
+  async first() { try { return await this.rpc('pull', { p_since: 0 }, { ms: 120000 }); } catch (e) { if (/^(PGRST202|42883)$/.test(e.code) || e.status === 404) throw this.err('The setup text was not run on this server yet.'); if (e.code === '42501' || e.status === 403) { this.keep(null); throw this.err('This login has no access to Factory ClanLog.'); } throw e; } },
 
   /* ---------- one thing at a time: reading and sending never cross ---------- */
   run(f) { const p = this.q.then(f, f); this.q = p.catch(() => { }); return p; },
@@ -4410,15 +4403,14 @@ union all select 'Making logins', case when has_table_privilege('auth.users', 'i
     this.ready = false; this.req('/auth/v1/logout?scope=local', { body: {}, again: true }).catch(() => { }); this.keep(null); this.hang(); this.me = null; this.held = ''; this.dirty = false; this.rev = 0; this.base = {}; DB = EMPTY(); Att.build(); return true; },
 
   /* ---------- connect this computer ---------- */
-  code() { return 'CL1.' + btoa(JSON.stringify([this.cfg.url, this.cfg.key])).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); },
-  read(c) { try { const [u, k] = JSON.parse(atob(String(c).trim().replace(/\s+/g, '').replace(/^CL1\./, '').replace(/-/g, '+').replace(/_/g, '/'))); return this.check(u, k); } catch (e) { throw this.err(/SECRET|https/.test(e.message) ? e.message : 'This is not a connection code'); } },
   size: d => ['employees', 'externals', 'attendance', 'ext_attendance', 'leaves', 'tickets', 'important_dates'].reduce((n, t) => n + (d[t] || []).length, 0),
   async copy(t, m) { try { await navigator.clipboard.writeText(t); } catch (e) { const a = document.createElement('textarea'); a.value = t; document.body.appendChild(a); a.select(); document.execCommand('copy'); a.remove(); } toast(m); },
   /** first time: make the admin, send the data of this computer, check that all of it arrived, then switch over */
   /** the app shows only what is on the server. Data saved on this computer before is never sent and never shown */
-  async connect(o, say) { this.held = ''; const local = DB, was = Auth.user, old = this.cfg, wasOn = this.on;
-    try { this.cfg = this.check(o.url, o.key); if (o.code !== undefined) { say('Making the admin login…'); try { await this.rpc('first_admin', { p_code: o.code, p_name: o.name, p_username: o.user, p_password: o.pw }, { open: true }); } catch (e) { if (e.code === 'PGRST202' || e.status === 404) throw this.err('The setup text was not run on this server yet.'); throw e; } }
-      say('Signing in…'); await this.signIn(o.user, o.pw); const j = await this.first(); if (Store.db && local.users.length) await Store.write(); clearTimeout(Store.t); LS.set('kzp-net', JSON.stringify(this.cfg)); this.on = true; this.dirty = false; this.open(j); }
+  async connect(o, say) { this.held = ''; const local = DB, was = Auth.user, old = this.cfg, wasOn = this.on; let made = false;
+    const first = async pw => { try { await this.rpc('first_admin', { p_name: o.user.trim(), p_username: o.user, p_password: pw }, { open: true }); } catch (e) { if (/already has an admin/.test(e.message)) throw this.err('Wrong username or password.'); if (/^(PGRST202|42883)$/.test(e.code) || e.status === 404) throw this.err('The server is not ready. Press "Copy setup text", run it on the server, then press Start.'); if (/^No admin yet/.test(e.message)) throw this.err('You are the first one. Type the password again to become the admin.', { first: true }); throw e; } };
+    try { this.cfg = this.check(o.url, o.key); say('Signing in…'); try { await this.signIn(o.user, o.pw); } catch (e) { if (!/^Wrong username/.test(e.message)) throw e; await first(o.first ? o.pw : ''); made = true; await this.signIn(o.user, o.pw); }
+      const j = await this.first(); if (Store.db && local.users.length) await Store.write(); clearTimeout(Store.t); LS.set('kzp-net', JSON.stringify(this.cfg)); this.on = true; this.dirty = false; this.open(j); return made; }
     catch (e) { DB = local; this.cfg = old; this.base = {}; this.me = null; this.keep(null); this.on = wasOn; this.ready = false; Auth.user = was; Att.build(); throw e; } },
   async old() { try { const d = Store.db || (Store.db = await Store.open()), v = await Store.get('data'), f = await Files.local.all(); return { n: v ? this.size(v) + (v.users || []).length : 0, f: f.length }; } catch (e) { return { n: 0, f: 0 }; } },
   async wipe() { if (!Store.db) Store.db = await Store.open(); await new Promise((res, rej) => { const tx = Store.db.transaction('kv', 'readwrite'), s = tx.objectStore('kv'); s.delete('data'); s.delete('rev'); tx.oncomplete = res; tx.onerror = () => rej(tx.error); }); for (const f of await Files.local.all()) await Files.local.del(f.id); },
@@ -4437,33 +4429,32 @@ union all select 'Making logins', case when has_table_privilege('auth.users', 'i
     if (this.on) { b.innerHTML = `<div class="card"><h2>Online server</h2><p class="muted small" style="margin:4px 0 12px">Everybody works on the same data. Changes show on every computer at once.</p>
         <div class="lb">${row('Status', '<span id="t-net2"></span>')}${row('Address', esc(this.cfg.url.replace(/^https?:\/\//, '')))}${row('Signed in', esc(Auth.user.name))}${row('Last update', this.last ? new Date(this.last).toTimeString().slice(0, 5) : '—')}</div>
         <div id="nt-old"></div>
-        <h2 style="margin-top:22px">Another computer</h2><p class="muted small" style="margin:4px 0 12px">Open the app there, press "Use the online server", and paste the connection code. Then sign in.</p>
-        <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn pri" id="nt-code">Copy connection code</button><button class="btn" id="nt-sql">Copy setup text</button><button class="btn danger" id="nt-off">Disconnect this computer</button></div></div>`;
-      $('#t-net2', b).textContent = this.bad ? 'No connection' : this.live ? 'Online, live' : 'Online'; $('#nt-code', b).onclick = () => this.copy(this.code(), 'Copied. It has no password in it'); $('#nt-sql', b).onclick = () => this.copy(this.SQL, 'Setup text copied');
+        <h2 style="margin-top:22px">Another computer</h2><p class="muted small" style="margin:4px 0 12px">Open the app there and enter these two, then the username and password. Only one time.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn pri" id="nt-cu">Copy server address</button><button class="btn pri" id="nt-ck">Copy publishable key</button><button class="btn" id="nt-sql">Copy setup text</button><button class="btn danger" id="nt-off">Disconnect this computer</button></div></div>`;
+      $('#t-net2', b).textContent = this.bad ? 'No connection' : this.live ? 'Online, live' : 'Online'; $('#nt-cu', b).onclick = () => this.copy(this.cfg.url, 'Server address copied'); $('#nt-ck', b).onclick = () => this.copy(this.cfg.key, 'Publishable key copied'); $('#nt-sql', b).onclick = () => this.copy(this.SQL, 'Setup text copied');
       this.old().then(o => { const x = $('#nt-old', b); if (!x || (!o.n && !o.f)) return; x.innerHTML = `<div class="note" style="margin-top:12px;display:flex;align-items:center;gap:12px"><div style="flex:1"><b>Old data is still on this computer</b> (${o.n} lines). It is not online and not shown.</div><button class="btn sm" id="nt-wipe">Remove…</button></div>`; $('#nt-wipe', b).onclick = () => this.askWipe(); });
       $('#nt-off', b).onclick = async () => { if (!(await ask('Disconnect this computer?', 'The data stays safe on the online server. This computer only stops using it.', 'Disconnect'))) return; if (!(await this.out())) return; try { localStorage.removeItem('kzp-net'); } catch (e) { } location.reload(); }; return; }
     this.form(b, `<h2>Online server</h2><p class="muted small" style="margin:4px 0 14px">Connect once, then everybody works on the same data, live. The app then shows only what is on the server. Data of this computer is not sent.</p>`, Auth.user, false); },
-  /** the opening screen until this computer is connected: setup code and password, no PIN */
+  /** the opening screen until this computer is connected: server address, key, username and password */
   start() { const has = DB.users.length > 0; $('#root').innerHTML = `<div class="login"><div class="box wide" id="nt-start"></div></div>`; const b = $('#nt-start');
     this.form(b, `${LOGO}<h1>Welcome</h1>`, { name: '', username: '' }, true);
-    b.insertAdjacentHTML('beforeend', `<div class="nt-ln"><button type="button" class="btn sm ghost" id="nt-link">I have a connection code</button><button type="button" class="btn sm ghost" id="nt-pin">Old data on this computer</button></div>`); $('#nt-pin').style.display = has || this.on ? '' : 'none'; if (this.on) { $('#nt-pin').textContent = 'Back to sign in'; $('#nt-url').value = this.cfg.url; $('#nt-key').value = this.cfg.key; }
-    $('#nt-link').onclick = () => this.paste(); $('#nt-pin').onclick = () => screenLogin(); $('#nt-c').focus(); },
+    b.insertAdjacentHTML('beforeend', `<div class="nt-ln"><button type="button" class="btn sm ghost" id="nt-pin">Old data on this computer</button></div>`); $('#nt-pin').style.display = has || this.on ? '' : 'none'; if (this.on) { $('#nt-pin').textContent = 'Back to sign in'; $('#nt-url').value = this.cfg.url; $('#nt-key').value = this.cfg.key; }
+    $('#nt-pin').onclick = () => screenLogin(); $(this.on ? '#nt-user' : '#nt-url').focus(); },
   form(b, top, me, start) {
     b.innerHTML = `<div class="${start ? '' : 'card'}">${top}
-${(P => start ? P[2] + P[1] : P[0] + P[1] + P[2])([`      <div class="nt-s"><i>1</i><div><b>Prepare the server</b><button class="btn" id="nt-sql" style="margin-top:10px">${I('doc')}Copy setup text</button></div></div>`, `      <div class="nt-s"><i>2</i><div><b>Connection</b><p>Both are on your server's API page. Never use the secret key.</p><div class="form"><label class="f"><span>Server address</span><input id="nt-url" placeholder="https://…" autocomplete="off" spellcheck="false"></label><label class="f"><span>Public key</span><input id="nt-key" autocomplete="off" spellcheck="false"></label></div></div></div>`, `      <div class="nt-s"><i>${start ? 1 : 3}</i><div><b>${start ? 'Setup code and password' : 'Admin login'}</b><div class="seg" id="nt-m" style="margin:8px 0 12px"><button data-v="new" class="on">First time</button><button data-v="old">I have an online login</button></div>
-        <div class="form"><label class="f nt-n"><span>Setup code</span><input id="nt-c" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX">${start ? '<span class="hint">No code yet? <button type="button" class="nt-a" id="nt-sql">Copy setup text</button></span>' : ''}</label><label class="f nt-n"><span>Your name</span><input id="nt-name" value="${esc(me.name)}" autocomplete="off"></label>
-        <label class="f"><span>Username</span><input id="nt-user" value="${esc(me.username)}" autocomplete="off"></label><label class="f"><span>Password</span><input id="nt-pw" type="password" autocomplete="new-password"><span class="hint nt-n">8 or more, with letters and numbers</span></label><label class="f nt-n"><span>Password again</span><input id="nt-pw2" type="password" autocomplete="new-password"></label></div></div></div>`])}
-      <div class="nt-e" id="nt-e"></div><div class="actions"><button class="btn pri" id="nt-go">${start ? 'Start' : 'Connect'}</button></div></div>`;
-    let first = true; $$('#nt-m button', b).forEach(x => x.onclick = () => { first = x.dataset.v === 'new'; $$('#nt-m button', b).forEach(y => y.classList.toggle('on', y === x)); $$('.nt-n', b).forEach(y => { y.hidden = !first; }); });
-    $('#nt-sql', b).onclick = () => this.copy(this.SQL, 'Setup text copied. Paste it on your server and press Run'); const say = (t, c = '') => { const e = $('#nt-e', b); if (e) { e.className = 'nt-e ' + c; e.textContent = t; } };
-    $('#nt-go', b).onclick = async () => { const v = id => $(id, b).value, pw = v('#nt-pw'); if (first) { if (!v('#nt-c').trim() || !v('#nt-name').trim()) return say('Enter the setup code and your name', 'bad'); if (pw.length < 8 || !/[a-z]/i.test(pw) || !/\d/.test(pw)) return say('Password: 8 or more, with letters and numbers', 'bad'); if (pw !== v('#nt-pw2')) return say('The two passwords are not the same', 'bad'); }
-      const g = $('#nt-go', b); g.disabled = true; this.busy = true; document.body.classList.add('nt-busy'); try { await this.connect({ url: v('#nt-url'), key: v('#nt-key'), user: v('#nt-user'), pw, name: v('#nt-name'), code: first ? v('#nt-c') : undefined }, say); SetView.close(); App.start(); if (start) Boot.play(); toast('Connected to the online server'); if (first) openModal(`<h2>You are online</h2><div class="sub">The app shows only what is on the server.</div><ul class="nt-l"><li>Add the other logins: Settings › Logins &amp; backup.</li><li>Set the super-user password in the same place.</li><li>Other computers: Settings › Online server › Copy connection code.</li></ul><div class="actions"><button class="btn pri" onclick="closeModal()">OK</button></div>`); }
-      catch (e) { if (/already has an admin/.test(e.message)) say('This server already has an admin. Choose "I have an online login".', 'bad'); else say(e.message, 'bad'); } finally { this.busy = false; document.body.classList.remove('nt-busy'); if (document.body.contains(g)) g.disabled = false; } }; },
-  /** on a new computer: paste the connection code */
-  paste() { openModal(`<h2>Use the online server</h2><div class="sub">Get the code on a connected computer: Settings › Online server › Copy connection code.</div><label class="f"><span>Connection code</span><textarea id="np-c" rows="3" style="width:100%" autocomplete="off" spellcheck="false" placeholder="CL1.…"></textarea></label><div class="nt-e bad" id="np-e"></div>
-      <div class="actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn pri" id="np-go">Continue</button></div>`);
-    $('#np-go').onclick = async () => { let c; try { c = this.read($('#np-c').value); } catch (e) { $('#np-e').textContent = e.message; return; } if (!(await ask('Connect to this server?', `${c.url.replace(/^https?:\/\//, '')}\n\nOnly continue if this is the Kidzink server. Your password is sent there.`, 'Connect'))) return; LS.set('kzp-net', JSON.stringify(c)); closeModal(); location.reload(); }; },
-  link() { return `<button type="button" class="btn" id="nt-link" style="margin-top:10px">${this.on ? 'I have a setup code' : 'Use the online server'}</button>`; },
+      <div class="form"><label class="f"><span>Server address (URL)</span><input id="nt-url" placeholder="https://…" autocomplete="off" spellcheck="false"></label><label class="f"><span>Publishable key</span><input id="nt-key" autocomplete="off" spellcheck="false"></label>
+        <label class="f"><span>Username</span><input id="nt-user" value="${esc(me.username)}" autocomplete="off"></label><label class="f"><span>Password</span><input id="nt-pw" type="password" autocomplete="off"></label></div>
+      <div class="nt-1" id="nt-1" style="display:none"><div class="form"><label class="f"><span>Password again</span><input id="nt-pw2" type="password" autocomplete="off"><span class="hint">8 or more, with letters and numbers</span></label></div></div>
+      <div class="nt-e" id="nt-e"></div><div class="actions"><button class="btn pri" id="nt-go">${start ? 'Start' : 'Connect'}</button></div>
+      <div class="nt-ln">New server? <button type="button" class="nt-a" id="nt-sql">Copy setup text</button></div></div>`;
+    let first = false; const say = (t, c = '') => { const e = $('#nt-e', b); if (e) { e.className = 'nt-e ' + c; e.textContent = t; } }, v = id => $(id, b).value;
+    $('#nt-sql', b).onclick = () => this.copy(this.SQL, 'Setup text copied. Paste it on your server and press Run');
+    const go = async () => { const g = $('#nt-go', b), pw = v('#nt-pw'); if (g.disabled) return; if (!v('#nt-url').trim() || !v('#nt-key').trim() || !v('#nt-user').trim() || !pw) return say('Fill in all four boxes', 'bad');
+      if (first) { if (pw.length < 8 || !/[a-z]/i.test(pw) || !/\d/.test(pw)) return say('Password: 8 or more, with letters and numbers', 'bad'); if (pw !== v('#nt-pw2')) return say('The two passwords are not the same', 'bad'); }
+      g.disabled = true; this.busy = true; document.body.classList.add('nt-busy'); try { const made = await this.connect({ url: v('#nt-url'), key: v('#nt-key'), user: v('#nt-user'), pw, first }, say); SetView.close(); App.start(); if (start) Boot.play(); toast('Connected to the online server'); if (made) openModal(`<h2>You are online</h2><div class="sub">The app shows only what is on the server.</div><ul class="nt-l"><li>Add the other logins: Settings › Logins &amp; backup.</li><li>Set the super-user password in the same place.</li></ul><div class="actions"><button class="btn pri" onclick="closeModal()">OK</button></div>`); }
+      catch (e) { say(e.message, 'bad'); if (e.first && !first) { first = true; $('#nt-1', b).style.display = ''; $('#nt-pw2', b).focus(); } } finally { this.busy = false; document.body.classList.remove('nt-busy'); if (document.body.contains(g)) g.disabled = false; } };
+    $('#nt-go', b).onclick = go; $$('input', b).forEach(x => { x.onkeydown = e => { if (e.key === 'Enter') go(); }; }); },
+  link() { return `<button type="button" class="btn" id="nt-link" style="margin-top:10px">${this.on ? 'Connect again' : 'Use the online server'}</button>`; },
 
   /* ---------- logins ---------- */
   users(b) { SetView.usersList(b, 'Edit / new password'); },
